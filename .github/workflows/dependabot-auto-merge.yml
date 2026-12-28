@@ -1,0 +1,124 @@
+name: Dependabot Auto Merge
+
+# Merges a Dependabot pull request once every CI result on its head commit is a success.
+#
+# This runs from the default branch with a write token, so it must never check out or
+# run code from the pull request. It only talks to the GitHub API.
+on:
+  workflow_run:
+    # Every workflow that runs on pull requests. The last one to finish does the merge.
+    workflows:
+      - CI
+      - Docker Compose Build Check
+      - Frontend Tests
+      - Go Backend Tests
+    types: [ completed ]
+    branches: [ 'dependabot/**' ]
+
+permissions: {}
+
+jobs:
+  merge:
+    name: Merge
+    # Pull requests from forks are ignored. The author is checked again in the script.
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: dependabot-auto-merge-${{ github.event.workflow_run.head_sha }}
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: read
+      checks: read
+      statuses: read
+    outputs:
+      merged: ${{ steps.merge.outputs.merged }}
+    steps:
+      - name: Merge if every check succeeded
+        id: merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          # Workflows without a path filter. They run on every pull request, so a missing
+          # result means that CI has not started yet.
+          REQUIRED_WORKFLOWS: '["CI", "Docker Compose Build Check"]'
+        run: |
+          set -euo pipefail
+
+          skip() {
+            echo "::notice::Not merging: $1"
+            exit 0
+          }
+
+          # Prints the number of the open Dependabot pull request whose head is still HEAD_SHA.
+          find_pull_request() {
+            gh api --method GET "repos/$REPO/pulls" \
+              -f state=open -f base=main -f head="${REPO%%/*}:$HEAD_BRANCH" |
+              jq -r '.[]
+                | select(.user.login == "dependabot[bot]" and .user.type == "Bot")
+                | select(.head.sha == env.HEAD_SHA and .head.repo.full_name == env.REPO)
+                | .number'
+          }
+
+          for _ in 1 2 3; do
+            number=$(find_pull_request)
+            [ -n "$number" ] || skip "no open Dependabot pull request has $HEAD_SHA as its head"
+
+            runs=$(gh api --paginate "repos/$REPO/actions/runs?head_sha=$HEAD_SHA&per_page=100" \
+              --jq '.workflow_runs[] | {kind: "workflow", name, result: (.conclusion // .status)}')
+            checks=$(gh api --paginate "repos/$REPO/commits/$HEAD_SHA/check-runs?per_page=100" \
+              --jq '.check_runs[] | {kind: "check", name, result: (.conclusion // .status)}')
+            statuses=$(gh api --paginate "repos/$REPO/commits/$HEAD_SHA/status?per_page=100" \
+              --jq '.statuses[] | {kind: "status", name: .context, result: .state}')
+
+            results=$(printf '%s\n' "$runs" "$checks" "$statuses" | jq -s '.')
+            jq -r '.[] | "\(.kind)\t\(.name)\t\(.result)"' <<< "$results"
+
+            missing=$(jq -r '
+              (env.REQUIRED_WORKFLOWS | fromjson) - [.[] | select(.kind == "workflow") | .name]
+              | join(", ")' <<< "$results")
+            [ -z "$missing" ] || skip "no result yet for: $missing"
+
+            not_green=$(jq -r '[.[] | select(.result != "success") | "\(.name) (\(.result))"]
+              | join(", ")' <<< "$results")
+            [ -z "$not_green" ] || skip "not successful: $not_green"
+
+            # --match-head-commit refuses the merge if the branch moved after the checks above.
+            if gh pr merge "$number" --repo "$REPO" --merge --match-head-commit "$HEAD_SHA"; then
+              echo "merged=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            # Dependabot rebases a conflicting pull request by itself, which starts CI again.
+            mergeable=$(gh pr view "$number" --repo "$REPO" --json mergeable --jq .mergeable)
+            [ "$mergeable" != "CONFLICTING" ] || skip "#$number conflicts with main"
+            sleep 10
+          done
+
+          echo "::error::Could not merge #$number"
+          exit 1
+
+  # A merge made with GITHUB_TOKEN does not start the "push" workflows on main,
+  # so start them here to keep checking main after every merge.
+  verify-main:
+    name: Start CI on main
+    needs: merge
+    if: needs.merge.outputs.merged == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh workflow run ci.yml --ref main
+          gh workflow run docker-compose.yml --ref main

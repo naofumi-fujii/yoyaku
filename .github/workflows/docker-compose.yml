@@ -5,6 +5,8 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  # Started by dependabot-auto-merge.yml after it merges into main
+  workflow_dispatch:
 
 jobs:
   build:
